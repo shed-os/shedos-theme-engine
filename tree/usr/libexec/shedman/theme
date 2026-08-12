@@ -86,7 +86,7 @@ run_renderer() {
     _run_post_apply_hooks
 }
 
-# Post-apply hook runner. Every executable file under
+# Post-apply hook runner. Every executable *.sh under
 # /etc/shedos/themes/post-apply.d/ runs in user-session context; the
 # hooks typically need to talk to per-user daemons (awww-daemon for
 # wallpaper IPC, waybar/walker reloads, etc.) which live under the
@@ -95,8 +95,16 @@ run_renderer() {
 # awww's socket resolves. Hooks are best-effort: a failing hook logs
 # a warning but doesn't fail the apply.
 _run_post_apply_hooks() {
-    local hooks_dir=$HOOKS_DIR
-    [[ -d $hooks_dir ]] || return 0
+    local hook
+    local -a hooks=()
+    for hook in "$HOOKS_DIR"/*.sh; do
+        [[ -x $hook ]] && hooks+=("$hook")
+    done
+    if (( ${#hooks[@]} == 0 )); then
+        echo "shedman theme: no hooks in $HOOKS_DIR; the theme is rendered but" \
+             "nothing was asked to reload" >&2
+        return 0
+    fi
 
     local runner=()
     if [[ -n "${SUDO_USER:-}" && "$SUDO_USER" != "root" && "$EUID" -eq 0 ]]; then
@@ -122,9 +130,7 @@ _run_post_apply_hooks() {
         )
     fi
 
-    local hook
-    for hook in "$hooks_dir"/*.sh; do
-        [[ -x $hook ]] || continue
+    for hook in "${hooks[@]}"; do
         if ! "${runner[@]}" "$hook"; then
             echo "shedman theme: post-apply hook $hook returned non-zero" >&2
         fi
