@@ -1,0 +1,23 @@
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+# The build pushes the pkgrel bump back here when a release is already
+# published, and a reusable workflow cannot grant itself the write.
+permissions:
+  contents: write
+jobs:
+  pipeline:
+    uses: shed-os/shedos-ci/.github/workflows/package-pipeline.yml@main
+    with:
+      packages: '["."]'
+      # The suites render for real rather than mocking the renderer, so the
+      # container needs what a render reaches for: tomlkit to parse, magick to
+      # blur a wallpaper with no shipped companion, and starship to accept the
+      # prompt config it is handed. The palettes come from the theme package
+      # this one depends on, read where that package installs them.
+      test_packages: >-
+        python-tomlkit imagemagick starship shedos-theme-catppuccin
+    secrets:
+      SHEDOS_DISPATCH_TOKEN: ${{ secrets.SHEDOS_DISPATCH_TOKEN }}

@@ -1,0 +1,4 @@
+name = "theme"
+package = "shedos-theme-engine"
+man = "shedman-theme.1"
+description = "inspect and switch the system theme (palette, wallpaper, fonts)"
