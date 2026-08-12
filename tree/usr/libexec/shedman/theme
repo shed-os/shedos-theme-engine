@@ -8,8 +8,17 @@
 
 set -euo pipefail
 
-PALETTES_DIR=/etc/shedos/themes/palettes
-RENDERER=/usr/lib/shedos/theme_renderer.py
+# The roots the suites point somewhere harmless; a box never sets them.
+ETC_ROOT=${SHEDOS_THEME_ETC_ROOT:-/etc}
+SHARE_ROOT=${SHEDOS_THEME_SHARE_ROOT:-/usr/share}
+LIB_ROOT=${SHEDOS_LIB_ROOT:-/usr/lib/shedos}
+
+SYSTEM_TOML=$ETC_ROOT/shedos/system.toml
+HOOKS_DIR=$ETC_ROOT/shedos/themes/post-apply.d
+RENDERER=$LIB_ROOT/theme_renderer.py
+# A theme package owns its palettes under /usr/share; a file dropped in /etc
+# overrides the one of the same name.
+PALETTE_DIRS=("$ETC_ROOT/shedos/themes/palettes" "$SHARE_ROOT/shedos/themes/palettes")
 
 usage() {
     cat <<'EOF'
@@ -34,15 +43,26 @@ EOF
 }
 
 list_palettes() {
-    local p
-    for p in "$PALETTES_DIR"/*.toml; do
-        [[ -f $p ]] || continue
-        basename "$p" .toml
+    local dir p
+    for dir in "${PALETTE_DIRS[@]}"; do
+        for p in "$dir"/*.toml; do
+            [[ -f $p ]] || continue
+            basename "$p" .toml
+        done
+    done | LC_ALL=C sort -u
+}
+
+# The file a palette name resolves to, first directory wins.
+palette_path() {
+    local dir
+    for dir in "${PALETTE_DIRS[@]}"; do
+        [[ -f $dir/$1.toml ]] && { printf '%s\n' "$dir/$1.toml"; return 0; }
     done
+    return 1
 }
 
 show_current() {
-    python3 - <<'PYEOF'
+    python3 - "$SYSTEM_TOML" <<'PYEOF'
 from pathlib import Path
 import sys
 try:
@@ -50,7 +70,7 @@ try:
 except ImportError:
     print("python-tomlkit not installed", file=sys.stderr)
     sys.exit(1)
-path = Path("/etc/shedos/system.toml")
+path = Path(sys.argv[1])
 if not path.is_file():
     print(f"{path} not found", file=sys.stderr)
     sys.exit(1)
@@ -75,7 +95,7 @@ run_renderer() {
 # awww's socket resolves. Hooks are best-effort: a failing hook logs
 # a warning but doesn't fail the apply.
 _run_post_apply_hooks() {
-    local hooks_dir=/etc/shedos/themes/post-apply.d
+    local hooks_dir=$HOOKS_DIR
     [[ -d $hooks_dir ]] || return 0
 
     local runner=()
@@ -113,12 +133,11 @@ _run_post_apply_hooks() {
 
 write_value() {
     local key=$1 value=$2
-    sudo python3 - "$key" "$value" <<'PYEOF'
+    sudo python3 - "$key" "$value" "$SYSTEM_TOML" <<'PYEOF'
 import sys
 from pathlib import Path
 import tomlkit
-key, value = sys.argv[1], sys.argv[2]
-path = Path("/etc/shedos/system.toml")
+key, value, path = sys.argv[1], sys.argv[2], Path(sys.argv[3])
 doc = tomlkit.parse(path.read_text())
 theme = doc.setdefault("theme", tomlkit.table())
 theme[key] = value
@@ -175,7 +194,7 @@ EOF
                 ;;
         esac
         if [[ $key == palette ]]; then
-            if [[ ! -f "$PALETTES_DIR/$value.toml" ]]; then
+            if ! palette_path "$value" >/dev/null; then
                 echo "shedman theme set: palette '$value' not found" >&2
                 echo "Available:" >&2
                 list_palettes | sed 's/^/  /' >&2

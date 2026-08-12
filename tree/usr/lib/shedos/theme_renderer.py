@@ -1,8 +1,7 @@
 """ShedOS theme reconciler.
 
-Reads /etc/shedos/system.toml's [theme] section + the named palette TOML
-under /etc/shedos/themes/palettes/, and renders nine canonical outputs
-into /etc/shedos/themes/current/:
+Reads /etc/shedos/system.toml's [theme] section + the named palette TOML,
+and renders ten canonical outputs into /etc/shedos/themes/current/:
 
   palette.lua       Lua table  (dofile'd by ~/.config/hypr/hyprland.lua;
                     drives border + shadow colors)
@@ -17,7 +16,13 @@ into /etc/shedos/themes/current/:
                     read it via STARSHIP_CONFIG)
   greeter.toml      Concrete values for shedos-greeter / prompt-ui Theme
   gsettings.sh      `gsettings set …` script (executed at Hyprland startup)
+
+Plus the wallpaper pair the desktop and the lock surface read:
+
   wallpaper.png     Symlink → [theme].wallpaper
+  wallpaper-blurred.png
+                    The same image softened — a symlink when the source
+                    ships a -blurred sibling, a generated file otherwise
 
 Plus one sentinel:
 
@@ -26,14 +31,23 @@ Plus one sentinel:
                   this file (or off MOVED_TO on `current` from the
                   parent dir) for a single stable signal per apply.
 
-Re-rendered any time `shedman apply`, `shedman theme apply`, or this
-module is invoked directly. The output directory is rewritten via a
-`current.tmp/ → current/` rename so a half-render never serves; a
-validation pass before the rename refuses to swap when any output is
+Palettes resolve from /etc/shedos/themes/palettes/ first and
+/usr/share/shedos/themes/palettes/ second: a theme data package owns its
+palettes under /usr/share, where pacman keeps them, and a file dropped in
+/etc overrides the one of the same name. A palette must carry every token
+in CANONICAL_PALETTE, and one that does not is refused before anything is
+written.
+
+Re-rendered by `shedman theme apply`, by the install scriptlet, or by
+invoking this module directly. The output directory is rewritten via a
+`current.tmp/ → current/` rename so a half-render never serves — five Rust
+surfaces watch the parent directory for that rename rather than polling —
+and a validation pass before it refuses to swap when any output is
 malformed (caller's `current/` keeps the previous good theme).
 """
 
 import argparse
+import os
 import re
 import shutil
 import subprocess
@@ -46,6 +60,26 @@ import tomlkit.exceptions as tomlkit_exc
 
 
 SCHEMA_VERSION = 1
+
+# The tokens a palette has to carry, and the colours ShedOS means by them.
+# This is the canonical copy: the sets compiled into shedos_palette.py,
+# shedos-prompt-ui and the skel hyprland.lua are offline-degradation copies of
+# it and are checked against it rather than the other way round.
+CANONICAL_PALETTE = {
+    "base": "#1e1e2e", "mantle": "#181825", "crust": "#11111b",
+    "text": "#cdd6f4", "subtext0": "#a6adc8", "subtext1": "#bac2de",
+    "surface0": "#313244", "surface1": "#45475a", "surface2": "#585b70",
+    "overlay0": "#6c7086", "overlay1": "#7f849c", "overlay2": "#9399b2",
+    "blue": "#89b4fa", "lavender": "#b4befe", "sapphire": "#74c7ec",
+    "sky": "#89dceb", "teal": "#94e2d5", "green": "#a6e3a1",
+    "yellow": "#f9e2af", "peach": "#fab387", "maroon": "#eba0ac",
+    "red": "#f38ba8", "mauve": "#cba6f7", "pink": "#f5c2e7",
+    "flamingo": "#f2cdcd", "rosewater": "#f5e0dc",
+}
+REQUIRED_TOKENS = frozenset(CANONICAL_PALETTE)
+
+ETC_ROOT = Path("/etc")
+SHARE_ROOT = Path("/usr/share")
 
 DEFAULT_PALETTE = "catppuccin-mocha-blue"
 DEFAULT_WALLPAPER = "/usr/share/shedos/wallpapers/lumen.png"
@@ -64,17 +98,59 @@ class ThemeRenderError(Exception):
     pass
 
 
-def _resolve_theme_inputs(system_doc, etc_root):
+def palette_dirs(etc_root=ETC_ROOT, share_root=SHARE_ROOT):
+    """The palette search path, the directory that wins first."""
+    return [Path(etc_root) / "shedos" / "themes" / "palettes",
+            Path(share_root) / "shedos" / "themes" / "palettes"]
+
+
+def available_palettes(etc_root=ETC_ROOT, share_root=SHARE_ROOT):
+    """``{name: path}`` across the search path."""
+    found = {}
+    for directory in palette_dirs(etc_root, share_root):
+        for path in sorted(directory.glob("*.toml")):
+            found.setdefault(path.stem, path)
+    return found
+
+
+def _metadata_dirs(etc_root, share_root):
+    return [Path(etc_root) / "shedos" / "themes" / "metadata",
+            Path(share_root) / "shedos" / "themes" / "metadata"]
+
+
+def gtk_theme_name(palette_name, primary_token, etc_root=ETC_ROOT,
+                   share_root=SHARE_ROOT):
+    """The GTK theme a palette asks for, or the name derived from its accent.
+
+    A theme package names the theme it was drawn against; the derivation is
+    what every palette got before there was anywhere to say otherwise, and an
+    unreadable metadata file is passed over rather than failing the render.
+    """
+    for directory in _metadata_dirs(etc_root, share_root):
+        for path in sorted(directory.glob("*.toml")):
+            try:
+                doc = tomlkit.parse(path.read_text())
+            except (OSError, tomlkit_exc.TOMLKitError):
+                continue
+            entry = (doc.get("palettes") or {}).get(palette_name) or {}
+            named = entry.get("gtk-theme")
+            if named:
+                return str(named)
+    return f"catppuccin-mocha-{primary_token}-standard+default"
+
+
+def _resolve_theme_inputs(system_doc, etc_root, share_root=SHARE_ROOT):
     theme = (system_doc.get("theme") if isinstance(system_doc, dict) else None) or {}
     wallpaper = theme.get("wallpaper", DEFAULT_WALLPAPER)
     palette_name = theme.get("palette", DEFAULT_PALETTE)
     font_ui = theme.get("font_ui", DEFAULT_FONT_UI)
     font_mono = theme.get("font_mono", DEFAULT_FONT_MONO)
 
-    palette_path = etc_root / "shedos" / "themes" / "palettes" / f"{palette_name}.toml"
-    if not palette_path.is_file():
+    palette_path = available_palettes(etc_root, share_root).get(palette_name)
+    if palette_path is None:
+        searched = ", ".join(str(d) for d in palette_dirs(etc_root, share_root))
         raise ThemeRenderError(
-            f"palette {palette_name!r} not found at {palette_path}"
+            f"palette {palette_name!r} not found in {searched}"
         )
     palette = tomlkit.parse(palette_path.read_text())
     colors = {k: str(v) for k, v in dict(palette.get("colors", {})).items()}
@@ -85,11 +161,21 @@ def _resolve_theme_inputs(system_doc, etc_root):
             raise ThemeRenderError(
                 f"palette {palette_name!r} color {name!r}={value!r} is not #rrggbb"
             )
+    missing = sorted(REQUIRED_TOKENS - set(colors))
+    if missing:
+        raise ThemeRenderError(
+            f"palette {palette_name!r} does not define {', '.join(missing)}"
+        )
     accent = palette.get("accent", {})
     primary_token = str(accent.get("primary", "blue"))
     secondary_token = str(accent.get("secondary", "mauve"))
-    primary_hex = colors.get(primary_token, "#89b4fa")
-    secondary_hex = colors.get(secondary_token, "#cba6f7")
+    for role, token in (("primary", primary_token),
+                        ("secondary", secondary_token)):
+        if token not in colors:
+            raise ThemeRenderError(
+                f"palette {palette_name!r} accent {role} names {token!r}, "
+                f"which its [colors] does not define"
+            )
 
     return {
         "wallpaper": wallpaper,
@@ -98,8 +184,10 @@ def _resolve_theme_inputs(system_doc, etc_root):
         "font_mono": font_mono,
         "colors": colors,
         "primary_token": primary_token,
-        "primary_hex": primary_hex,
-        "secondary_hex": secondary_hex,
+        "primary_hex": colors[primary_token],
+        "secondary_hex": colors[secondary_token],
+        "gtk_theme": gtk_theme_name(palette_name, primary_token,
+                                    etc_root, share_root),
     }
 
 
@@ -138,8 +226,8 @@ def _write_palette_lua(tmp, ctx):
         "return {",
         f'    active_border1  = "{rgba(ctx["primary_hex"], "ee")}",',
         f'    active_border2  = "{rgba(ctx["secondary_hex"], "ee")}",',
-        f'    inactive_border = "{rgba(colors.get("surface2", "#585b70"), "aa")}",',
-        f'    shadow          = "{rgba(colors.get("base", "#1e1e2e"), "ee")}",',
+        f'    inactive_border = "{rgba(colors["surface2"], "aa")}",',
+        f'    shadow          = "{rgba(colors["base"], "ee")}",',
         "}",
     ]
     (tmp / "palette.lua").write_text("\n".join(lines) + "\n")
@@ -159,18 +247,18 @@ def _write_greeter_toml(tmp, ctx, target):
     fonts["mono"] = ctx["font_mono"]
     doc["fonts"] = fonts
     colors = tomlkit.table()
-    colors["base"] = ctx["colors"].get("base", "#1e1e2e")
-    colors["text"] = ctx["colors"].get("text", "#cdd6f4")
+    colors["base"] = ctx["colors"]["base"]
+    colors["text"] = ctx["colors"]["text"]
     colors["accent"] = ctx["primary_hex"]
-    colors["red"] = ctx["colors"].get("red", "#f38ba8")
+    colors["red"] = ctx["colors"]["red"]
     # Extended tokens for the shedos-power overlay (prompt-ui Theme
     # defaults cover them when an older render lacks these keys).
     colors["accent_secondary"] = ctx["secondary_hex"]
-    colors["yellow"] = ctx["colors"].get("yellow", "#f9e2af")
-    colors["mantle"] = ctx["colors"].get("mantle", "#181825")
-    colors["surface0"] = ctx["colors"].get("surface0", "#313244")
-    colors["surface2"] = ctx["colors"].get("surface2", "#585b70")
-    colors["overlay1"] = ctx["colors"].get("overlay1", "#7f849c")
+    colors["yellow"] = ctx["colors"]["yellow"]
+    colors["mantle"] = ctx["colors"]["mantle"]
+    colors["surface0"] = ctx["colors"]["surface0"]
+    colors["surface2"] = ctx["colors"]["surface2"]
+    colors["overlay1"] = ctx["colors"]["overlay1"]
     doc["colors"] = colors
     (tmp / "greeter.toml").write_text(tomlkit.dumps(doc))
 
@@ -178,58 +266,54 @@ def _write_greeter_toml(tmp, ctx, target):
 def _write_kitty_colors(tmp, ctx):
     c = ctx["colors"]
     accent = ctx["primary_hex"]
-
-    def g(name, fallback):
-        return c.get(name, fallback)
-
     lines = [
         f"# output_schema_version = {SCHEMA_VERSION}",
         "# Auto-generated by shedman theme apply; do not edit.",
         "# Included by ~/.config/kitty/kitty.conf.",
         "",
-        f"foreground              {g('text', '#cdd6f4')}",
-        f"background              {g('base', '#1e1e2e')}",
-        f"selection_foreground    {g('base', '#1e1e2e')}",
-        f"selection_background    {g('rosewater', '#f5e0dc')}",
+        f"foreground              {c['text']}",
+        f"background              {c['base']}",
+        f"selection_foreground    {c['base']}",
+        f"selection_background    {c['rosewater']}",
         "",
-        f"cursor                  {g('rosewater', '#f5e0dc')}",
-        f"cursor_text_color       {g('base', '#1e1e2e')}",
+        f"cursor                  {c['rosewater']}",
+        f"cursor_text_color       {c['base']}",
         "",
-        f"url_color               {g('rosewater', '#f5e0dc')}",
+        f"url_color               {c['rosewater']}",
         "",
         f"active_border_color     {accent}",
-        f"inactive_border_color   {g('overlay0', '#6c7086')}",
-        f"bell_border_color       {g('yellow', '#f9e2af')}",
+        f"inactive_border_color   {c['overlay0']}",
+        f"bell_border_color       {c['yellow']}",
         "",
-        f"active_tab_foreground   {g('crust', '#11111b')}",
+        f"active_tab_foreground   {c['crust']}",
         f"active_tab_background   {accent}",
-        f"inactive_tab_foreground {g('text', '#cdd6f4')}",
-        f"inactive_tab_background {g('mantle', '#181825')}",
-        f"tab_bar_background      {g('crust', '#11111b')}",
+        f"inactive_tab_foreground {c['text']}",
+        f"inactive_tab_background {c['mantle']}",
+        f"tab_bar_background      {c['crust']}",
         "",
-        f"mark1_foreground {g('base', '#1e1e2e')}",
-        f"mark1_background {g('lavender', '#b4befe')}",
-        f"mark2_foreground {g('base', '#1e1e2e')}",
+        f"mark1_foreground {c['base']}",
+        f"mark1_background {c['lavender']}",
+        f"mark2_foreground {c['base']}",
         f"mark2_background {ctx['secondary_hex']}",
-        f"mark3_foreground {g('base', '#1e1e2e')}",
-        f"mark3_background {g('sapphire', '#74c7ec')}",
+        f"mark3_foreground {c['base']}",
+        f"mark3_background {c['sapphire']}",
         "",
-        f"color0 {g('surface1', '#45475a')}",
-        f"color8 {g('surface2', '#585b70')}",
-        f"color1 {g('red', '#f38ba8')}",
-        f"color9 {g('red', '#f38ba8')}",
-        f"color2  {g('green', '#a6e3a1')}",
-        f"color10 {g('green', '#a6e3a1')}",
-        f"color3  {g('yellow', '#f9e2af')}",
-        f"color11 {g('yellow', '#f9e2af')}",
-        f"color4  {g('blue', '#89b4fa')}",
-        f"color12 {g('blue', '#89b4fa')}",
-        f"color5  {g('pink', '#f5c2e7')}",
-        f"color13 {g('pink', '#f5c2e7')}",
-        f"color6  {g('teal', '#94e2d5')}",
-        f"color14 {g('teal', '#94e2d5')}",
-        f"color7  {g('subtext1', '#bac2de')}",
-        f"color15 {g('subtext0', '#a6adc8')}",
+        f"color0 {c['surface1']}",
+        f"color8 {c['surface2']}",
+        f"color1 {c['red']}",
+        f"color9 {c['red']}",
+        f"color2  {c['green']}",
+        f"color10 {c['green']}",
+        f"color3  {c['yellow']}",
+        f"color11 {c['yellow']}",
+        f"color4  {c['blue']}",
+        f"color12 {c['blue']}",
+        f"color5  {c['pink']}",
+        f"color13 {c['pink']}",
+        f"color6  {c['teal']}",
+        f"color14 {c['teal']}",
+        f"color7  {c['subtext1']}",
+        f"color15 {c['subtext0']}",
     ]
     (tmp / "kitty-colors.conf").write_text("\n".join(lines) + "\n")
 
@@ -243,20 +327,20 @@ def _write_mako_colors(tmp, ctx):
         "# Included by ~/.config/mako/config as its last global line; the",
         "# urgency sections here carry the colors, the skel sections keep",
         "# the timeouts.",
-        f"background-color={c.get('base', '#1e1e2e')}dd",
-        f"text-color={c.get('text', '#cdd6f4')}",
+        f"background-color={c['base']}dd",
+        f"text-color={c['text']}",
         f"border-color={accent}",
         "",
         "[urgency=low]",
-        f"border-color={c.get('subtext0', '#a6adc8')}",
+        f"border-color={c['subtext0']}",
         "",
         "[urgency=normal]",
         f"border-color={accent}",
         "",
         "[urgency=critical]",
-        f"border-color={c.get('red', '#f38ba8')}",
-        f"background-color={c.get('base', '#1e1e2e')}ff",
-        f"text-color={c.get('red', '#f38ba8')}",
+        f"border-color={c['red']}",
+        f"background-color={c['base']}ff",
+        f"text-color={c['red']}",
     ]
     (tmp / "mako-colors.conf").write_text("\n".join(lines) + "\n")
 
@@ -270,12 +354,12 @@ def _write_fzf_zsh(tmp, ctx):
         "# Auto-generated by shedman theme apply; do not edit.",
         "# Sourced by the skel .zshrc; sets the fzf colors from the theme.",
         'export FZF_DEFAULT_OPTS=" \\',
-        f"--color=bg+:{c.get('surface0', '#313244')},bg:{c.get('base', '#1e1e2e')}"
-        f",spinner:{c.get('rosewater', '#f5e0dc')},hl:{c.get('red', '#f38ba8')} \\",
-        f"--color=fg:{c.get('text', '#cdd6f4')},header:{c.get('red', '#f38ba8')}"
-        f",info:{secondary},pointer:{c.get('rosewater', '#f5e0dc')} \\",
-        f"--color=marker:{c.get('rosewater', '#f5e0dc')},fg+:{c.get('text', '#cdd6f4')}"
-        f",prompt:{accent},hl+:{c.get('red', '#f38ba8')} \\",
+        f"--color=bg+:{c['surface0']},bg:{c['base']}"
+        f",spinner:{c['rosewater']},hl:{c['red']} \\",
+        f"--color=fg:{c['text']},header:{c['red']}"
+        f",info:{secondary},pointer:{c['rosewater']} \\",
+        f"--color=marker:{c['rosewater']},fg+:{c['text']}"
+        f",prompt:{accent},hl+:{c['red']} \\",
         "--border='rounded' --border-label='' --preview-window='border-rounded' \\",
         "--prompt=' ' --marker='\U000f0e1e ' --pointer=' ' --separator='─'\"",
     ]
@@ -297,21 +381,21 @@ def _write_fzf_bash(tmp, ctx):
 def _write_starship_toml(tmp, ctx):
     c = ctx["colors"]
     pal = {
-        "os_fg": c.get("crust", "#11111b"),
-        "os_bg": c.get("subtext1", "#bac2de"),
-        "dir_fg": c.get("text", "#cdd6f4"),
+        "os_fg": c["crust"],
+        "os_bg": c["subtext1"],
+        "dir_fg": c["text"],
         "dir_bg": ctx["primary_hex"],
-        "git_fg": c.get("crust", "#11111b"),
-        "git_clean_bg": c.get("green", "#a6e3a1"),
-        "rail_fg": c.get("subtext0", "#a6adc8"),
-        "rail_bg": c.get("surface0", "#313244"),
-        "dur_fg": c.get("crust", "#11111b"),
-        "dur_bg": c.get("yellow", "#f9e2af"),
-        "time_fg": c.get("crust", "#11111b"),
-        "time_bg": c.get("subtext1", "#bac2de"),
-        "frame": c.get("surface2", "#585b70"),
-        "ok": c.get("green", "#a6e3a1"),
-        "error": c.get("red", "#f38ba8"),
+        "git_fg": c["crust"],
+        "git_clean_bg": c["green"],
+        "rail_fg": c["subtext0"],
+        "rail_bg": c["surface0"],
+        "dur_fg": c["crust"],
+        "dur_bg": c["yellow"],
+        "time_fg": c["crust"],
+        "time_bg": c["subtext1"],
+        "frame": c["surface2"],
+        "ok": c["green"],
+        "error": c["red"],
     }
     palette_lines = "\n".join(f'{k} = "{v}"' for k, v in pal.items())
     rail = "".join(
@@ -437,13 +521,12 @@ disabled = true
 
 
 def _write_gsettings_sh(tmp, ctx):
-    accent = ctx["primary_token"]
-    gtk_theme_name = f"catppuccin-mocha-{accent}-standard+default"
+    gtk_theme = ctx["gtk_theme"]
     body = (
         "#!/usr/bin/env bash\n"
         f"# output_schema_version={SCHEMA_VERSION}\n"
         "# Auto-generated by shedman theme apply; do not edit.\n"
-        f'gsettings set org.gnome.desktop.interface gtk-theme "{gtk_theme_name}"\n'
+        f'gsettings set org.gnome.desktop.interface gtk-theme "{gtk_theme}"\n'
         'gsettings set org.gnome.desktop.interface icon-theme "Papirus-Dark"\n'
         'gsettings set org.gnome.desktop.interface cursor-theme "Adwaita"\n'
         'gsettings set org.gnome.desktop.interface color-scheme "prefer-dark"\n'
@@ -461,7 +544,7 @@ def _write_gsettings_sh(tmp, ctx):
         '# every libadwaita app picks up the accent.\n'
         'mkdir -p "$HOME/.config/gtk-4.0"\n'
         f'cat > "$HOME/.config/gtk-4.0/gtk.css" <<EOF\n'
-        f'@import url("file:///usr/share/themes/{gtk_theme_name}/gtk-4.0/gtk.css");\n'
+        f'@import url("file:///usr/share/themes/{gtk_theme}/gtk-4.0/gtk.css");\n'
         'EOF\n'
     )
     (tmp / "gsettings.sh").write_text(body)
@@ -581,14 +664,15 @@ def _validate_outputs(tmp):
     return errors
 
 
-def render_theme(system_doc: dict, etc_root: Path = Path("/etc"),
+def render_theme(system_doc: dict, etc_root: Path = ETC_ROOT,
+                 share_root: Path = SHARE_ROOT,
                  dry_run: bool = False) -> Path:
     """Render the active theme. Returns the path to the live current/ dir.
 
     On dry_run=True, writes outputs to a temp dir and returns that path
     (caller is responsible for inspection + cleanup).
     """
-    ctx = _resolve_theme_inputs(system_doc, etc_root)
+    ctx = _resolve_theme_inputs(system_doc, etc_root, share_root)
 
     target = etc_root / "shedos" / "themes" / "current"
     tmp = etc_root / "shedos" / "themes" / "current.tmp"
@@ -653,7 +737,7 @@ def render_theme(system_doc: dict, etc_root: Path = Path("/etc"),
     return target
 
 
-def _check(system_toml_path: Path) -> int:
+def _check(system_toml_path: Path, etc_root: Path, share_root: Path) -> int:
     """Validate inputs without writing any output."""
     if not system_toml_path.is_file():
         print(f"theme_renderer --check: {system_toml_path} not found",
@@ -661,7 +745,7 @@ def _check(system_toml_path: Path) -> int:
         return 1
     try:
         doc = tomlkit.parse(system_toml_path.read_text())
-        _resolve_theme_inputs(doc, Path("/etc"))
+        _resolve_theme_inputs(doc, etc_root, share_root)
     except (tomlkit_exc.TOMLKitError, ThemeRenderError) as e:
         print(f"theme_renderer --check: {e}", file=sys.stderr)
         return 1
@@ -686,10 +770,13 @@ def _main() -> int:
     )
     args = parser.parse_args()
 
-    sys_toml_path = Path("/etc/shedos/system.toml")
+    # The two roots the suites point somewhere harmless; a box never sets them.
+    etc_root = Path(os.environ.get("SHEDOS_THEME_ETC_ROOT", ETC_ROOT))
+    share_root = Path(os.environ.get("SHEDOS_THEME_SHARE_ROOT", SHARE_ROOT))
+    sys_toml_path = etc_root / "shedos" / "system.toml"
 
     if args.check:
-        return _check(sys_toml_path)
+        return _check(sys_toml_path, etc_root, share_root)
 
     if not sys_toml_path.is_file():
         print(f"theme_renderer: {sys_toml_path} not found; skipping",
@@ -698,7 +785,8 @@ def _main() -> int:
 
     doc = tomlkit.parse(sys_toml_path.read_text())
     try:
-        rendered = render_theme(doc, dry_run=args.dry_run)
+        rendered = render_theme(doc, etc_root=etc_root,
+                                share_root=share_root, dry_run=args.dry_run)
     except ThemeRenderError as e:
         print(f"theme_renderer: {e}", file=sys.stderr)
         return 1
