@@ -6,7 +6,7 @@
 
 pkgname=shedos-theme-engine
 pkgver=2026.08.09
-pkgrel=1
+pkgrel=2
 pkgdesc='The ShedOS theme reconciler and the output contract it renders'
 arch=('any')
 url='https://github.com/shedos-org/shedos-theme-engine'
