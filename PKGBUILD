@@ -9,7 +9,7 @@ pkgver=2026.08.09
 pkgrel=1
 pkgdesc='The ShedOS theme reconciler and the output contract it renders'
 arch=('any')
-url='https://github.com/shed-os/shedos-theme-engine'
+url='https://github.com/shedos-org/shedos-theme-engine'
 license=('GPL-3.0-or-later')
 
 makedepends=(
@@ -27,7 +27,7 @@ depends=(
     'shedos-theme-catppuccin'  # the palette DEFAULT_PALETTE names
 )
 
-source=("git+https://github.com/shed-os/shedos-theme-engine.git#tag=$pkgver")
+source=("git+https://github.com/shedos-org/shedos-theme-engine.git#tag=$pkgver")
 sha256sums=('SKIP')
 
 prepare() {

@@ -9,7 +9,7 @@ permissions:
   contents: write
 jobs:
   pipeline:
-    uses: shed-os/shedos-ci/.github/workflows/package-pipeline.yml@main
+    uses: shedos-org/shedos-ci/.github/workflows/package-pipeline.yml@main
     with:
       packages: '["."]'
       # The suites render for real rather than mocking the renderer, so the
